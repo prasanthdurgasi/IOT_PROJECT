@@ -1,0 +1,1200 @@
+// ==UserScript==
+// @name         District Booking Assistant - V16 COORDINATED RELIABILITY FIX
+// @namespace    district-auto-click
+// @version      16.2-coordinated-reliability
+// @description  V16 booking flow with bounded retry/backoff for transient Supabase coordination errors
+// @match        https://www.district.in/*
+// @match        https://cdn-eu.seatsio.net/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const PREFIX = '[District V16]';
+    const CLICK_COOLDOWN_MS = 2000;
+    const CHECK_INTERVAL_MS = 250;
+    const DISTRICT_ORIGIN = 'https://www.district.in';
+    const DIAG = false;
+    // Emit each diagnostic event as ONE JSON string. Chrome's copy/export of
+    // console logs otherwise collapses object arguments to the word "Object",
+    // hiding the scope, session, seat IDs and server response needed for review.
+    function diag(stage, details = {}) {
+        if (!DIAG) return;
+        let serialized;
+        try {
+            serialized = JSON.stringify(details, (key, value) => {
+                if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };
+                if (typeof value === 'bigint') return value.toString();
+                return value;
+            });
+        } catch (error) {
+            serialized = JSON.stringify({ serializationError: String(error), detailsType: typeof details });
+        }
+        console.log('[V16 COORD DIAG] ' + JSON.stringify({
+            timestamp: new Date().toISOString(),
+            stage: String(stage),
+            details: serialized ? JSON.parse(serialized) : null
+        }));
+    }
+
+    // ============================================================
+    // SEATS.IO IFRAME: W SHORTCUT, FIT-TO-VIEW, SEAT SELECTION
+    // ============================================================
+    if (window.top !== window.self) {
+        let maxTickets = null;
+        let lastSelectedSignature = null;
+        let lastStatusSignature = '';
+        let stableFingerprint = '';
+        let stablePolls = 0;
+        let lastFitSize = '';
+        let fitTimer = null;
+        let lastIframeRetryAt = 0;
+        let iframeConflictObserver = null;
+        const pendingCoordRequests = new Map();
+        const temporarilyBlockedSeatIds = new Map();
+        let coordRequestSequence = 0;
+
+        function getSubChart() {
+            try {
+                if (typeof chart === 'undefined' || !chart) return null;
+                const floors = chart.floors && chart.floors.floors;
+                if (!floors || !floors.length || !floors[0].getSubChart) return null;
+                return floors[0].getSubChart();
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function getSeatId(seat) {
+            return seat && (seat.seatId || seat.id || seat.label ||
+                (typeof seat.getId === 'function' && seat.getId()) ||
+                (typeof seat.getLabel === 'function' && seat.getLabel()));
+        }
+
+        function getSeatsIoChartKey() {
+            // Seats.io loads the published chart through this resource URL inside this iframe.
+            // Do not guess a chart identifier from seat labels or District stand names.
+            try {
+                const pattern = /\/charts\/([0-9a-f-]{36})\/published\//i;
+                for (const entry of performance.getEntriesByType('resource').slice().reverse()) {
+                    const match = String(entry.name || '').match(pattern);
+                    if (match) return match[1];
+                }
+                if (typeof chart !== 'undefined' && chart) {
+                    for (const key of ['chartKey', 'chartId', 'chartUuid', 'key']) {
+                        const value = chart[key];
+                        if (typeof value === 'string' && /^[0-9a-f-]{36}$/i.test(value)) return value;
+                    }
+                }
+            } catch (e) {}
+            return null;
+        }
+
+        function requestSharedSeatClaim(ids) {
+            const chartKey = getSeatsIoChartKey();
+            if (!chartKey || !ids.length) { diag('IFRAME_CLAIM_NOT_SENT', { reason: !chartKey ? 'chart-key-missing' : 'empty-seat-list', seatIds: ids }); return Promise.resolve({ status: 'unavailable', reason: !chartKey ? 'chart-key-missing' : 'empty-seat-list' }); }
+            diag('IFRAME_CLAIM_SENT', { requestId: 'pending', chartKey, seatIds: ids, href: location.href });
+            const requestId = `v16-${Date.now()}-${++coordRequestSequence}`;
+            return new Promise(resolve => {
+                const timeout = setTimeout(() => {
+                    pendingCoordRequests.delete(requestId);
+                    diag('IFRAME_PARENT_RESPONSE_TIMEOUT', { requestId, chartKey, seatIds: ids, timeoutMs: 6200 });
+                    resolve({ status: 'unavailable', reason: 'parent-timeout' });
+                }, 6200);
+                pendingCoordRequests.set(requestId, result => {
+                    diag('IFRAME_CLAIM_RESULT', { requestId, chartKey, seatIds: ids, result });
+                    clearTimeout(timeout);
+                    pendingCoordRequests.delete(requestId);
+                    resolve(result);
+                });
+                window.parent.postMessage({
+                    type: 'DISTRICT_V16_COORD_CLAIM_REQUEST',
+                    requestId,
+                    chartKey,
+                    seatIds: ids.map(String)
+                }, DISTRICT_ORIGIN);
+            });
+        }
+
+        function temporarilyBlockConflictingSeats(ids) {
+            const until = Date.now() + 8000;
+            for (const id of ids || []) temporarilyBlockedSeatIds.set(String(id), until);
+        }
+
+        function getUnblockedSelectableSeats(seats) {
+            const now = Date.now();
+            for (const [id, until] of temporarilyBlockedSeatIds.entries()) {
+                if (until <= now) temporarilyBlockedSeatIds.delete(id);
+            }
+            return seats.filter(seat => !temporarilyBlockedSeatIds.has(String(getSeatId(seat))));
+        }
+
+        function reportClaimSettlement(candidateIds, selectedIds) {
+            window.parent.postMessage({
+                type: 'DISTRICT_V16_COORD_CLAIM_SETTLED',
+                candidateIds: candidateIds.map(String),
+                selectedIds: selectedIds.map(String)
+            }, DISTRICT_ORIGIN);
+        }
+
+        function isSelectable(seat) {
+            try {
+                return !!seat && typeof seat.isSelectable === 'function' && seat.isSelectable();
+            } catch (e) {
+                return false;
+            }
+        }
+
+        function isSelected(seat) {
+            try {
+                return !!seat && typeof seat.isSelected === 'function' && seat.isSelected();
+            } catch (e) {
+                return false;
+            }
+        }
+
+        function getCenter(seat) {
+            try {
+                const p = typeof seat.getCenter === 'function' ? seat.getCenter() : seat.center;
+                if (p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))) {
+                    return { x: Number(p.x), y: Number(p.y) };
+                }
+            } catch (e) {}
+            return null;
+        }
+
+        function readSeats() {
+            const sub = getSubChart();
+            if (!sub || typeof sub.allSeats !== 'function') return null;
+            const seats = sub.allSeats() || [];
+            return Array.from(seats).filter(s => getSeatId(s));
+        }
+
+        function selectedSignature(seats) {
+            return seats.filter(isSelected).map(getSeatId).sort().join('|');
+        }
+
+        function seatSnapshot(seats) {
+            const selectedSeats = seats.filter(isSelected);
+            const selectableSeats = seats.filter(seat => isSelectable(seat) && !isSelected(seat));
+            const selectedIds = selectedSeats.map(getSeatId).map(String).sort();
+            const selectableIds = selectableSeats.map(getSeatId).map(String).sort();
+            const capacity = selectedSeats.length + selectableSeats.length;
+            const target = maxTickets ? Math.min(maxTickets, capacity) : 0;
+            const fingerprint = `${selectedIds.join(',')}#${selectableIds.join(',')}`;
+            return { selectedSeats, selectableSeats, selectedIds, selectableIds, capacity, target, fingerprint };
+        }
+
+        function sendStatus(seats, snapshot) {
+            const state = snapshot || seatSnapshot(seats);
+            const selected = state.selectedSeats.length;
+            const stable = state.fingerprint === stableFingerprint;
+            const overSelected = !!maxTickets && selected > maxTickets;
+            const targetReached = state.target > 0 && selected === state.target && !overSelected;
+            const canCheckout = targetReached && stable && stablePolls >= 3;
+            const signature = [state.fingerprint, stable ? 1 : 0, stablePolls >= 3 ? 1 : 0, canCheckout ? 1 : 0].join(':');
+            if (signature === lastStatusSignature) return;
+            lastStatusSignature = signature;
+            window.parent.postMessage({
+                type: 'DISTRICT_V16_SEAT_STATUS',
+                selectedCount: selected,
+                availableCount: state.capacity,
+                selectableCount: state.selectableSeats.length,
+                targetCount: state.target,
+                maxTickets: maxTickets,
+                selectedIds: state.selectedIds,
+                overSelected: overSelected,
+                automaticSelection: 'disabled',
+                stable: stable && stablePolls >= 3,
+                canCheckout: canCheckout
+            }, DISTRICT_ORIGIN);
+        }
+
+        // Seat selection is intentionally manual. This script only observes the
+        // Seats.io state and reports when the manually selected quantity is stable.
+
+        function pollSeats() {
+            handleIframeConflict();
+            const seats = readSeats();
+            if (!seats) return;
+            const state = seatSnapshot(seats);
+            const signature = state.selectedIds.join('|');
+            if (lastSelectedSignature === null) {
+                lastSelectedSignature = signature;
+            } else if (signature !== lastSelectedSignature) {
+                console.log(PREFIX, 'Seat state changed; reconciling current state while respecting P pause toggle');
+                lastSelectedSignature = signature;
+                stablePolls = 0;
+                stableFingerprint = '';
+                lastStatusSignature = '';
+            }
+
+            if (state.fingerprint === stableFingerprint && !selectionInProgress) {
+                stablePolls++;
+            } else {
+                stableFingerprint = state.fingerprint;
+                stablePolls = 1;
+            }
+            sendStatus(seats, state);
+            if (maxTickets && state.selectedSeats.length > maxTickets) {
+                console.warn(PREFIX, `Manual selection exceeds the ticket limit (${state.selectedSeats.length}/${maxTickets}). Remove excess seats manually before checkout.`);
+            }
+
+        }
+
+        // Manual seat changes do not pause automation automatically. Use P to pause/resume.
+
+        function findIframeRetryAction() {
+            const candidates = [...document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]')];
+            return candidates.find(el => {
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) < 0.05) return false;
+                if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                const label = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.value].map(v => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase());
+                return label.some(v => /^(TRY AGAIN|RETRY|TRY AGAIN\s*\(?\d*\)?|RETRY\s*NOW)$/.test(v) || v.includes('TRY AGAIN'));
+            }) || null;
+        }
+
+        function handleIframeConflict() {
+            const retry = findIframeRetryAction();
+            if (!retry || Date.now() - lastIframeRetryAt < 1600) return;
+            lastIframeRetryAt = Date.now();
+            selectionInProgress = false;
+            lastAttemptFingerprint = '';
+            attemptCount = 0;
+            stablePolls = 0;
+            stableFingerprint = '';
+            lastStatusSignature = '';
+            console.warn(PREFIX, 'Conflict/retry action detected inside Seats.io iframe; clicking retry and reconciling replacements');
+            retry.click();
+            setTimeout(() => {
+                const fresh = readSeats();
+                if (fresh) pollSeats();
+            }, 650);
+        }
+
+        function fitSeatMap() {
+            try {
+                if (typeof chart === 'undefined' || !chart || !chart.renderer) return false;
+                const zoomer = chart.renderer.zoomerAndPanner;
+                if (!zoomer || !zoomer.canvasWidth || !zoomer.canvasHeight) return false;
+                const size = `${zoomer.canvasWidth}x${zoomer.canvasHeight}`;
+                if (size === lastFitSize) return true;
+                lastFitSize = size;
+                if (typeof zoomer.zoomAndPanResetAnimated === 'function') {
+                    zoomer.zoomAndPanResetAnimated();
+                }
+                console.log(PREFIX, 'Seat map fitted to available canvas:', size);
+                return true;
+            } catch (error) {
+                console.debug(PREFIX, 'Waiting for chart fit:', error);
+                return false;
+            }
+        }
+
+        function scheduleFit() {
+            clearTimeout(fitTimer);
+            fitTimer = setTimeout(() => {
+                lastFitSize = '';
+                fitSeatMap();
+            }, 450);
+        }
+
+        window.addEventListener('resize', scheduleFit);
+        if (typeof ResizeObserver !== 'undefined') {
+            const ro = new ResizeObserver(scheduleFit);
+            ro.observe(document.documentElement);
+        }
+
+        window.addEventListener('resize', scheduleFit, { passive: true });
+        window.addEventListener('orientationchange', scheduleFit, { passive: true });
+        window.addEventListener('message', event => {
+            if (event.origin !== DISTRICT_ORIGIN) return;
+            if (event.data && event.data.type === 'DISTRICT_V16_COORD_CLAIM_RESULT') {
+                const resolve = pendingCoordRequests.get(event.data.requestId);
+                if (resolve) resolve({
+                    status: event.data.status,
+                    conflictIds: Array.isArray(event.data.conflictIds) ? event.data.conflictIds : [],
+                    reason: event.data.reason || ''
+                });
+                return;
+            }
+            if (event.data && event.data.type === 'DISTRICT_V16_FIT') {
+                lastFitSize = '';
+                fitSeatMap();
+                return;
+            }
+            if (event.data && event.data.type === 'DISTRICT_V16_RECONCILE') {
+                lastAttemptFingerprint = '';
+                attemptCount = 0;
+                stablePolls = 0;
+                stableFingerprint = '';
+                lastStatusSignature = '';
+                console.log(PREFIX, 'Conflict retry requested; refreshing seat availability and replacing missing seats');
+                pollSeats();
+                return;
+            }
+            if (event.data && event.data.type === 'DISTRICT_V16_CONFIG') {
+                const next = Number(event.data.maxTickets);
+                if (Number.isInteger(next) && next > 0 && next !== maxTickets) {
+                    maxTickets = next;
+                    // Preserve the user's explicit P pause state when configuration is refreshed.
+                    autoAttempted = false;
+                    attemptCount = 0;
+                    lastAutoSelectionAt = 0;
+                    lastSelectedSignature = null;
+                    lastAttemptFingerprint = '';
+                    lastAttemptAt = 0;
+                    stableFingerprint = '';
+                    stablePolls = 0;
+                    lastStatusSignature = '';
+                    console.log(PREFIX, 'Received ticket target:', maxTickets);
+                    pollSeats();
+                }
+            }
+        });
+
+        window.addEventListener('keydown', event => {
+            if (event.key.toLowerCase() !== 'w' || event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
+            const target = event.target;
+            if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
+            event.preventDefault();
+            window.parent.postMessage({ type: 'DISTRICT_V16_FORCE_CHECKOUT' }, DISTRICT_ORIGIN);
+        }, true);
+
+        if (typeof MutationObserver !== 'undefined') {
+            iframeConflictObserver = new MutationObserver(() => handleIframeConflict());
+            iframeConflictObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });
+        }
+        console.log(PREFIX, 'Seats.io monitor active; seat selection is manual and P shortcut is removed');
+        let attempts = 0;
+        const initTimer = setInterval(() => {
+            attempts++;
+            fitSeatMap();
+            pollSeats();
+            if (attempts >= 120) clearInterval(initTimer);
+        }, 500);
+        setInterval(pollSeats, 300);
+        return;
+    }
+
+    // ============================================================
+    // DISTRICT PAGE: PRESERVED V8 FLOW + REVERSIBLE MAP LAYOUT
+    // ============================================================
+    let maxTickets = null;
+    let lastClickTime = 0;
+    let bookButtonClicked = false;
+    let bookClickPending = false;
+    let originalTitle = document.title;
+    let quantityDialogRef = null;
+    let quantitySelectionRequested = false;
+    let quantityProceedClicked = false;
+    let detailsProceedClicked = false;
+    let returnedFromSeats = false;
+    let previousPath = location.pathname;
+    let checkoutClicked = false;
+    let seatStatus = null;
+    let forceCheckoutRequested = false;
+    let lastTryAgainClickAt = 0;
+    let checkoutClickAt = 0;
+    let checkoutConfirmed = false;
+    let checkoutRetryTimer = null;
+    let checkoutRetryCount = 0;
+    let checkoutRetryNotBefore = 0;
+
+    // Optional cross-profile coordination. If any part is unavailable, V16 falls back.
+    const COORD_SUPABASE_URL = 'https://ztxapixlxpctykacjcwf.supabase.co';
+    const COORD_PUBLISHABLE_KEY = 'sb_publishable_ssP1aJegTMcHTVo6oKuvGw_W4HJUCxr';
+    const COORD_FUNCTION_URL = `${COORD_SUPABASE_URL}/functions/v1/seat-coordinator`;
+    // Load test: 70 sessions had no infra errors, but 100 sessions produced 8 HTTP 503s.
+    // Allow a longer first attempt and one bounded retry for transient coordination failures.
+    const COORD_TIMEOUT_MS = 2600;
+    const COORD_MAX_ATTEMPTS = 2;
+    const COORD_LEASE_SECONDS = 30;
+    const COORD_RENEW_INTERVAL_MS = 10000;
+    let coordMetadata = null;
+    let coordMetadataLoadKey = '';
+    let coordMetadataRetryAt = 0;
+    let coordMetadataPromise = null;
+    let coordAuthPromise = null;
+    let coordAuthRetryAt = 0;
+    let coordAuth = null;
+    let coordSessionId = (window.crypto && typeof window.crypto.randomUUID === 'function') ? window.crypto.randomUUID() : `v16-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    let coordActiveClaims = new Set();
+    let coordClaimScope = null;
+    let coordLastRenewAt = 0;
+    let coordPageWasSeats = false;
+
+    diag('PARENT_SCRIPT_STARTED', { href: location.href, sessionId: coordSessionId, timeoutMs: COORD_TIMEOUT_MS });
+
+    let layoutSnapshot = null;
+    let layoutSignature = '';
+    let layoutApplyTimer = null;
+
+    function getDistrictShowRoute() {
+        const match = location.pathname.match(/\/shows\/([a-f0-9]{24})(?:\/([a-f0-9]{24}))?(?:\/|$)/i);
+        return match ? { showId: match[1], itemGroupId: match[2] || null } : null;
+    }
+
+    function coordStorageGet(key) {
+        try { return sessionStorage.getItem(key); } catch (e) { return null; }
+    }
+    function coordStorageSet(key, value) {
+        try { sessionStorage.setItem(key, value); } catch (e) {}
+    }
+
+    async function refreshOrCreateCoordAuth() {
+        const now = Date.now();
+        const access = coordStorageGet('district_v16_coord_access');
+        const refresh = coordStorageGet('district_v16_coord_refresh');
+        const expiry = Number(coordStorageGet('district_v16_coord_expiry') || 0);
+        if (access && expiry > now + 45000) {
+            coordAuth = { access_token: access, user_id: coordStorageGet('district_v16_coord_user') };
+            return coordAuth;
+        }
+        const headers = { 'Content-Type': 'application/json', 'apikey': COORD_PUBLISHABLE_KEY, 'Authorization': `Bearer ${COORD_PUBLISHABLE_KEY}` };
+        let response = null;
+        if (refresh) {
+            try {
+                response = await fetch(`${COORD_SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+                    method: 'POST', headers, body: JSON.stringify({ refresh_token: refresh })
+                });
+            } catch (e) {}
+            if (response && !response.ok) response = null;
+        }
+        if (!response) {
+            // Supabase Anonymous Sign-Ins must be enabled in the project Auth settings.
+            response = await fetch(`${COORD_SUPABASE_URL}/auth/v1/signup`, {
+                method: 'POST', headers, body: JSON.stringify({ data: { source: 'district-v16' } })
+            });
+        }
+        if (!response.ok) throw new Error(`Supabase anonymous auth HTTP ${response.status}`);
+        const data = await response.json();
+        if (!data.access_token || !data.user?.id) throw new Error('Supabase did not return an anonymous session');
+        coordAuth = { access_token: data.access_token, user_id: data.user.id };
+        coordStorageSet('district_v16_coord_access', data.access_token);
+        if (data.refresh_token) coordStorageSet('district_v16_coord_refresh', data.refresh_token);
+        coordStorageSet('district_v16_coord_user', data.user.id);
+        coordStorageSet('district_v16_coord_expiry', String(Date.now() + (Number(data.expires_in) || 3600) * 1000));
+        return coordAuth;
+    }
+
+    function ensureCoordAuth() {
+        if (coordAuth?.access_token) return Promise.resolve(coordAuth);
+        if (Date.now() < coordAuthRetryAt) return Promise.resolve(null);
+        if (!coordAuthPromise) {
+            coordAuthPromise = refreshOrCreateCoordAuth().then(auth => {
+                coordAuthRetryAt = 0;
+                return auth;
+            }).catch(error => {
+                console.warn(PREFIX, 'Supabase anonymous authentication unavailable; existing V16 fallback remains active:', error);
+                coordAuth = null;
+                coordAuthRetryAt = Date.now() + 30000;
+                return null;
+            }).finally(() => { coordAuthPromise = null; });
+        }
+        return coordAuthPromise;
+    }
+
+    async function coordCall(payload, options = {}) {
+        const diagStartedAt = performance.now();
+        const timeoutMs = options.timeoutMs || COORD_TIMEOUT_MS;
+        diag('EDGE_CALL_BEGIN', {
+            op: payload.op,
+            seatIds: payload.seat_ids || [],
+            scope: payload.event_key ? { event_key: payload.event_key, chart_key: payload.chart_key, stand_key: payload.stand_key } : null,
+            timeoutMs,
+            maxAttempts: COORD_MAX_ATTEMPTS
+        });
+
+        const auth = await ensureCoordAuth();
+        if (!auth?.access_token || !coordMetadata || !coordSessionId) {
+            const result = { status: 'unavailable', reason: 'metadata-or-auth-missing' };
+            diag('EDGE_CALL_SKIPPED', { op: payload.op, hasAuth: !!auth?.access_token, hasMetadata: !!coordMetadata, hasSession: !!coordSessionId });
+            return result;
+        }
+
+        const body = JSON.stringify({ ...payload, session_id: coordSessionId });
+        const attempts = COORD_MAX_ATTEMPTS;
+        let lastResult = { status: 'unavailable', reason: 'not-attempted' };
+
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+            const controller = new AbortController();
+            let timer = null;
+            let timedOut = false;
+            try {
+                const work = fetch(COORD_FUNCTION_URL, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'apikey': COORD_PUBLISHABLE_KEY,
+                        'Authorization': `Bearer ${auth.access_token}`
+                    },
+                    body,
+                    signal: controller.signal,
+                    keepalive: !!options.keepalive
+                });
+                const timeout = new Promise((_, reject) => {
+                    timer = setTimeout(() => {
+                        timedOut = true;
+                        controller.abort();
+                        reject(new Error('coordination-timeout'));
+                    }, timeoutMs);
+                });
+                const response = await Promise.race([work, timeout]);
+                clearTimeout(timer);
+                diag('EDGE_HTTP_RESPONSE', {
+                    op: payload.op,
+                    httpStatus: response.status,
+                    attempt,
+                    elapsedMs: Math.round(performance.now() - diagStartedAt)
+                });
+
+                if (response.status === 401) {
+                    coordStorageSet('district_v16_coord_expiry', '0');
+                    return { status: 'unavailable', reason: 'edge-auth-expired' };
+                }
+
+                if (response.ok) {
+                    const data = await response.json();
+                    diag('EDGE_CALL_RESULT', { op: payload.op, attempt, elapsedMs: Math.round(performance.now() - diagStartedAt), result: data });
+                    return data && data.status ? data : { status: 'unavailable', reason: 'invalid-edge-response' };
+                }
+
+                lastResult = { status: 'unavailable', reason: `edge-http-${response.status}` };
+                const retryableHttp = response.status === 429 || response.status >= 500;
+                if (!retryableHttp || attempt === attempts) return lastResult;
+            } catch (error) {
+                clearTimeout(timer);
+                lastResult = {
+                    status: 'unavailable',
+                    reason: timedOut ? 'timeout' : `network-error:${String(error).slice(0, 160)}`
+                };
+                diag(timedOut ? 'EDGE_CALL_TIMEOUT' : 'EDGE_CALL_ERROR', {
+                    op: payload.op,
+                    attempt,
+                    elapsedMs: Math.round(performance.now() - diagStartedAt),
+                    timeoutMs,
+                    error: String(error)
+                });
+                if (attempt === attempts) return lastResult;
+            } finally {
+                clearTimeout(timer);
+            }
+
+            // Same session + same seat IDs makes claim retries idempotent at the SQL layer.
+            // Jitter spreads retries from many tabs instead of synchronizing another burst.
+            const retryDelayMs = 180 + Math.floor(Math.random() * 220);
+            diag('EDGE_CALL_RETRY', { op: payload.op, nextAttempt: attempt + 1, retryDelayMs, previousReason: lastResult.reason || '' });
+            await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+        }
+
+        return lastResult;
+    }
+
+    async function loadCoordMetadata() {
+        const route = getDistrictShowRoute();
+        if (!route) { coordMetadata = null; return null; }
+        const loadKey = `${route.showId}:${route.itemGroupId || ''}`;
+        if (coordMetadataLoadKey === loadKey && coordMetadata) return coordMetadata;
+        if (coordMetadataLoadKey === loadKey && coordMetadataPromise) return coordMetadataPromise;
+        if (coordMetadataLoadKey === loadKey && Date.now() < coordMetadataRetryAt) return null;
+        coordMetadataLoadKey = loadKey;
+        coordMetadata = null;
+        coordMetadataPromise = (async () => {
+            try {
+                const url = `${DISTRICT_ORIGIN}/gw/consumer/events/v1/event/get-event-data-for-buy-page/${encodeURIComponent(route.showId)}?include_season_pass=true`;
+                const response = await fetch(url, { credentials: 'include' });
+                if (!response.ok) throw new Error(`District event-data HTTP ${response.status}`);
+                const json = await response.json();
+                const data = json?.data;
+                if (!data?.event_id || !data?._id || !Array.isArray(data.items_for_sale)) throw new Error('District event identifiers missing');
+                const item = route.itemGroupId ? data.items_for_sale.find(x => String(x._id) === route.itemGroupId) : null;
+                coordMetadata = {
+                    districtEventId: String(data.event_id),
+                    districtShowId: String(data._id),
+                    showIdV2: data.show_id_v2 == null ? '' : String(data.show_id_v2),
+                    itemGroupId: item?._id ? String(item._id) : null,
+                    standName: item?.name ? String(item.name) : null,
+                    seatsIoEventKey: item?.seats_io_id ? String(item.seats_io_id) : null
+                };
+                diag('DISTRICT_METADATA_READY', { eventId: coordMetadata.districtEventId, showId: coordMetadata.districtShowId, itemGroupId: coordMetadata.itemGroupId, standName: coordMetadata.standName, seatsIoEventKey: coordMetadata.seatsIoEventKey });
+                console.log(PREFIX, 'Dynamic District event metadata detected:', {
+                    eventId: coordMetadata.districtEventId,
+                    showId: coordMetadata.districtShowId,
+                    itemGroupId: coordMetadata.itemGroupId,
+                    standName: coordMetadata.standName,
+                    hasSeatsIoEventKey: !!coordMetadata.seatsIoEventKey
+                });
+                ensureCoordAuth();
+                return coordMetadata;
+            } catch (error) {
+                diag('DISTRICT_METADATA_FAILED', { showId: route.showId, itemGroupId: route.itemGroupId, error: String(error) });
+                console.warn(PREFIX, 'Could not identify District event/stand; using existing V16 logic:', error);
+                coordMetadata = null;
+                coordMetadataRetryAt = Date.now() + 3000;
+                return null;
+            } finally {
+                coordMetadataPromise = null;
+            }
+        })();
+        return coordMetadataPromise;
+    }
+
+    function currentCoordScope(chartKey) {
+        if (!coordMetadata?.districtEventId || !coordMetadata?.districtShowId || !coordMetadata?.itemGroupId || !coordMetadata?.seatsIoEventKey || !chartKey) return null;
+        return {
+            // Include show and Seats.io event key so separate sessions/charts never collide.
+            event_key: `district:${coordMetadata.districtEventId}:show:${coordMetadata.districtShowId}:seatsio:${coordMetadata.seatsIoEventKey}`,
+            chart_key: String(chartKey),
+            stand_key: String(coordMetadata.itemGroupId)
+        };
+    }
+
+    async function releaseCoordSeats(ids, scope = coordClaimScope) {
+        if (!ids?.length || !scope || !coordSessionId) return;
+        const result = await coordCall({ op: 'release', ...scope, seat_ids: ids.map(String) });
+        if (result.status === 'released' || result.status === 'ok') {
+            for (const id of ids) coordActiveClaims.delete(String(id));
+        }
+    }
+
+    async function releaseAllCoordSeats(keepalive = false) {
+        if (!coordSessionId || !coordActiveClaims.size) return;
+        await coordCall({ op: 'release_all' }, { timeoutMs: 700, keepalive });
+        coordActiveClaims.clear(); coordClaimScope = null;
+    }
+
+    function handleCoordClaimRequest(event) {
+        const frame = [...document.querySelectorAll('iframe')].find(f => f.contentWindow === event.source);
+        if (!frame || !Array.isArray(event.data.seatIds) || !event.data.seatIds.length) return;
+        (async () => {
+            let result = { status: 'unavailable', reason: 'coordination-not-ready' };
+            // Metadata is fetched as soon as the District show route appears. If it is not ready
+            // by the seat-selection request, fail open immediately rather than delaying V16.
+            const scope = currentCoordScope(event.data.chartKey);
+            diag('PARENT_CLAIM_REQUEST_RECEIVED', { requestId: event.data.requestId, chartKey: event.data.chartKey, seatIds: event.data.seatIds, metadataReady: !!coordMetadata, scope });
+            if (scope) {
+                result = await coordCall({
+                    op: 'claim', ...scope,
+                    seat_ids: event.data.seatIds.map(String),
+                    lease_seconds: COORD_LEASE_SECONDS
+                });
+                if (result.status === 'claimed') {
+                    coordClaimScope = scope;
+                    for (const id of event.data.seatIds) coordActiveClaims.add(String(id));
+                }
+            }
+            diag('PARENT_CLAIM_RESPONSE_SENT', { requestId: event.data.requestId, status: result.status, reason: result.reason || '', conflictIds: result.conflict_ids || result.conflictIds || [] });
+            try {
+                event.source.postMessage({
+                    type: 'DISTRICT_V16_COORD_CLAIM_RESULT',
+                    requestId: event.data.requestId,
+                    status: result.status || 'unavailable',
+                    conflictIds: result.conflict_ids || result.conflictIds || [],
+                    reason: result.reason || ''
+                }, 'https://cdn-eu.seatsio.net');
+            } catch (e) {}
+        })();
+    }
+
+    function handleCoordClaimSettlement(data) {
+        const candidates = Array.isArray(data.candidateIds) ? data.candidateIds.map(String) : [];
+        const selected = new Set(Array.isArray(data.selectedIds) ? data.selectedIds.map(String) : []);
+        const release = candidates.filter(id => !selected.has(id) && coordActiveClaims.has(id));
+        diag('PARENT_CLAIM_SETTLEMENT_RECEIVED', { candidates, selectedIds: [...selected], release });
+        if (release.length) releaseCoordSeats(release);
+        for (const id of candidates) if (!selected.has(id)) coordActiveClaims.delete(id);
+    }
+
+    function reconcileCoordClaims(selectedIds) {
+        const selected = new Set((selectedIds || []).map(String));
+        const release = [...coordActiveClaims].filter(id => !selected.has(id));
+        if (release.length) releaseCoordSeats(release);
+    }
+
+    async function renewCoordClaims() {
+        if (!location.pathname.endsWith('/seats') || !coordActiveClaims.size || !coordClaimScope) return;
+        if (Date.now() - coordLastRenewAt < COORD_RENEW_INTERVAL_MS) return;
+        coordLastRenewAt = Date.now();
+        const result = await coordCall({
+            op: 'claim', ...coordClaimScope,
+            seat_ids: [...coordActiveClaims], lease_seconds: COORD_LEASE_SECONDS
+        });
+        if (result.status !== 'claimed') console.warn(PREFIX, 'Seat-claim renewal failed; claims will expire automatically:', result.reason || result.status);
+    }
+
+    function clean(text) { return (text || '').replace(/\s+/g, ' ').trim().toUpperCase(); }
+    function visible(el) {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) > 0.05;
+    }
+    function enabled(button) {
+        return !!button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' && visible(button);
+    }
+    function notify(message) {
+        console.log(PREFIX, message);
+        const oldTitle = document.title;
+        document.title = '🔔 ' + message;
+        setTimeout(() => { if (document.title === '🔔 ' + message) document.title = oldTitle; }, 3000);
+    }
+
+    // BOOK TICKETS: manual start only; automatic clicking is disabled.
+    function playBeep() {
+        try {
+            const audio = new Audio('data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABAAZGF0YQAAAAA=');
+            audio.volume = 1.0;
+            audio.play().catch(() => {});
+        } catch (e) {}
+    }
+    function flashTitle() {
+        document.title = '⚠ BOOK TICKETS CLICKED!';
+        setTimeout(() => { document.title = originalTitle; }, 5000);
+    }
+    function findBookTicketsElement() {
+        // Target the actual interactive control, not a text-bearing parent/span.
+        const labelled = document.querySelector('button[aria-label="Book tickets" i]');
+        if (labelled && visible(labelled) && enabled(labelled)) return labelled;
+        return [...document.querySelectorAll('button')].find(button =>
+            visible(button) && enabled(button) &&
+            (clean(button.innerText) === 'BOOK TICKETS' || clean(button.getAttribute('aria-label')) === 'BOOK TICKETS')
+        ) || null;
+    }
+    function notifyAndClick(btn) {
+        const now = Date.now();
+        if (bookButtonClicked || (bookClickPending && now - lastClickTime < CLICK_COOLDOWN_MS)) return;
+        // Reset the booking state only for the first attempt, never on a retry.
+        if (!bookClickPending) {
+            maxTickets = null;
+            quantityDialogRef = null;
+            quantitySelectionRequested = false;
+            quantityProceedClicked = false;
+            detailsProceedClicked = false;
+            returnedFromSeats = false;
+            checkoutClicked = false;
+            checkoutConfirmed = false;
+            forceCheckoutRequested = false;
+        }
+        lastClickTime = now;
+        bookClickPending = true;
+        console.log('[District AutoClick] Interactive BOOK TICKETS button found → clicking immediately:', btn);
+        btn.click(); playBeep(); flashTitle();
+    }
+    function tryClick() {
+        // Automatic BOOK TICKETS clicking is intentionally disabled.
+        // The user must click BOOK TICKETS manually to start the booking flow.
+        return;
+    }
+
+    // V8 quantity selection preserved.
+    function findQuantityDialog() {
+        const heading = [...document.querySelectorAll('h1,h2,h3,h4,h5,p')].find(el => visible(el) && clean(el.innerText) === 'SELECT NUMBER OF TICKETS');
+        if (!heading) return null;
+        let parent = heading;
+        for (let i = 0; i < 8 && parent; i++) {
+            const buttons = [...parent.querySelectorAll('button')];
+            const quantities = buttons.filter(b => visible(b) && /^\d+$/.test(clean(b.innerText)));
+            const proceed = buttons.find(b => clean(b.innerText) === 'PROCEED');
+            if (quantities.length && proceed) return parent;
+            parent = parent.parentElement;
+        }
+        return null;
+    }
+    function handleQuantity() {
+        const dialog = findQuantityDialog();
+        if (!dialog) {
+            // Popup can briefly disappear during React transitions. Keep the booking-level
+            // selection flags and maxTickets; otherwise it may restart the quantity flow.
+            return;
+        }
+        quantityDialogRef = dialog;
+        if (bookClickPending && !bookButtonClicked) {
+            bookButtonClicked = true;
+            bookClickPending = false;
+            console.log(PREFIX, 'BOOK TICKETS click confirmed: quantity dialog detected');
+        }
+        const options = [...dialog.querySelectorAll('button')]
+            .filter(b => visible(b) && enabled(b) && /^\d+$/.test(clean(b.innerText)))
+            .map(button => ({ button, quantity: Number(clean(button.innerText)) }))
+            .filter(x => Number.isInteger(x.quantity) && x.quantity > 0)
+            .sort((a, b) => b.quantity - a.quantity);
+        if (!options.length) return;
+        const highest = options[0];
+        maxTickets = highest.quantity;
+        if (!quantitySelectionRequested) {
+            quantitySelectionRequested = true;
+            console.log(PREFIX, 'Maximum ticket quantity stored:', maxTickets);
+            highest.button.click();
+            notify('Maximum quantity selected: ' + maxTickets);
+            return;
+        }
+        if (quantityProceedClicked) return;
+        const proceed = [...dialog.querySelectorAll('button')].find(b => clean(b.innerText) === 'PROCEED');
+        if (enabled(proceed)) {
+            quantityProceedClicked = true; proceed.click(); notify('Quantity Proceed clicked');
+        }
+    }
+
+    function restoreSeatMapLayout() {
+        if (layoutApplyTimer) { clearTimeout(layoutApplyTimer); layoutApplyTimer = null; }
+        if (!layoutSnapshot) return;
+        for (const item of layoutSnapshot) {
+            if (!item.el || !item.el.isConnected) continue;
+            if (item.hadStyle) item.el.setAttribute('style', item.styleText);
+            else item.el.removeAttribute('style');
+        }
+        layoutSnapshot = null;
+        layoutSignature = '';
+        console.log(PREFIX, 'Original stadium and seat-map layout restored');
+    }
+
+    function applySeatMapLayout() {
+        if (!location.pathname.endsWith('/seats')) { restoreSeatMapLayout(); return; }
+        const iframe = document.querySelector('iframe[title="seating chart"]') ||
+            [...document.querySelectorAll('iframe')].find(f => /seatsio/i.test(f.src || '') || /seating chart/i.test(f.title || ''));
+        if (!iframe) return;
+
+        let root = null;
+        let current = iframe.parentElement;
+        for (let i = 0; current && i < 14; i++, current = current.parentElement) {
+            const children = [...current.children];
+            const containsFrame = children.some(child => child === iframe || child.contains(iframe));
+            const style = getComputedStyle(current);
+            if (containsFrame && children.length >= 2 && style.display === 'flex' && style.flexDirection === 'row') {
+                root = current; break;
+            }
+        }
+        if (!root) return;
+        const children = [...root.children];
+        const mapPanel = children.find(child => child === iframe || child.contains(iframe));
+        const stadiumPanel = children.find(child => child !== mapPanel);
+        if (!mapPanel || !stadiumPanel) return;
+
+        const signature = [root, mapPanel, stadiumPanel, iframe].map(el => {
+            if (!el) return '';
+            if (!el.dataset.districtV14LayoutId) el.dataset.districtV14LayoutId = Math.random().toString(36).slice(2);
+            return el.dataset.districtV14LayoutId;
+        }).join(':');
+        if (signature === layoutSignature) return;
+        // Restore any old tree before snapshotting a React-replaced layout.
+        restoreSeatMapLayout();
+
+        const elements = [root, stadiumPanel, mapPanel];
+        let wrapper = iframe.parentElement;
+        for (let i = 0; wrapper && wrapper !== mapPanel && i < 12; i++, wrapper = wrapper.parentElement) elements.push(wrapper);
+        elements.push(iframe);
+        const unique = [...new Set(elements)];
+        layoutSnapshot = unique.map(el => ({ el, hadStyle: el.hasAttribute('style'), styleText: el.getAttribute('style') || '' }));
+        layoutSignature = signature;
+
+        stadiumPanel.style.setProperty('display', 'none', 'important');
+        for (const el of [root, mapPanel, ...unique.filter(el => el !== stadiumPanel)]) {
+            el.style.setProperty('width', '100%', 'important');
+            el.style.setProperty('max-width', '100%', 'important');
+            el.style.setProperty('min-width', '0', 'important');
+        }
+        root.style.setProperty('height', 'min(76vh, 900px)', 'important');
+        root.style.setProperty('min-height', '0', 'important');
+        root.style.setProperty('overflow', 'hidden', 'important');
+        mapPanel.style.setProperty('flex', '1 1 100%', 'important');
+        mapPanel.style.setProperty('height', 'min(76vh, 900px)', 'important');
+        mapPanel.style.setProperty('min-height', '0', 'important');
+        mapPanel.style.setProperty('overflow', 'hidden', 'important');
+        iframe.style.setProperty('display', 'block', 'important');
+        iframe.style.setProperty('height', 'min(76vh, 900px)', 'important');
+        iframe.style.setProperty('min-height', '320px', 'important');
+        iframe.style.setProperty('max-height', '900px', 'important');
+        console.log(PREFIX, 'Full-screen seat map layout applied; stadium panel hidden temporarily');
+        scheduleIframeFit(iframe);
+    }
+
+    function scheduleIframeFit(iframe) {
+        if (layoutApplyTimer) clearTimeout(layoutApplyTimer);
+        layoutApplyTimer = setTimeout(() => {
+            try { iframe.contentWindow.postMessage({ type: 'DISTRICT_V16_FIT' }, '*'); } catch (e) {}
+        }, 500);
+    }
+
+    function findCheckoutButton() {
+        return [...document.querySelectorAll('button')].find(b => clean(b.innerText) === 'CHECKOUT' && visible(b));
+    }
+
+    function hasValidSeatTarget() {
+        if (!seatStatus || seatStatus.stable !== true || seatStatus.canCheckout !== true) return false;
+        const selected = Number(seatStatus.selectedCount) || 0;
+        const target = Number(seatStatus.targetCount) || 0;
+        return target > 0 && selected === target && seatStatus.overSelected !== true;
+    }
+
+    function watchCheckoutTransition() {
+        if (checkoutConfirmed || !checkoutClicked || !location.pathname.endsWith('/seats')) return;
+        if (isCheckoutProgressVisible()) {
+            checkoutConfirmed = true;
+            forceCheckoutRequested = false;
+            checkoutClicked = false;
+            console.log(PREFIX, 'Checkout/payment stage detected; retry loop stopped');
+            return;
+        }
+        if (findTryAgainButton()) {
+            handleSeatConflict();
+            return;
+        }
+        const button = findCheckoutButton();
+        if (button && enabled(button)) {
+            checkoutClicked = false;
+            checkoutRetryNotBefore = Date.now() + 1800;
+            handleAutomaticCheckout();
+            return;
+        }
+        console.log(PREFIX, 'Checkout still processing or temporarily unavailable; continuing transition watch');
+        checkoutRetryTimer = setTimeout(watchCheckoutTransition, 1800);
+    }
+
+    function triggerCheckout(reason, forceNow = false) {
+        if (!location.pathname.endsWith('/seats') || checkoutClicked || checkoutConfirmed) return false;
+        if (!forceNow && !hasValidSeatTarget()) {
+            console.log(PREFIX, 'Checkout waiting: manually select the requested ticket quantity and wait for seat-state verification');
+            return false;
+        }
+        const checkout = findCheckoutButton();
+        if (!enabled(checkout)) {
+            console.log(PREFIX, 'Checkout button is not available yet; keeping checkout request pending');
+            return false;
+        }
+        checkoutClicked = true;
+        checkoutClickAt = Date.now();
+        checkout.click();
+        checkoutRetryCount++;
+        notify(reason);
+        if (checkoutRetryTimer) clearTimeout(checkoutRetryTimer);
+        checkoutRetryTimer = setTimeout(() => {
+            if (checkoutConfirmed || !location.pathname.endsWith('/seats')) return;
+            if (isCheckoutProgressVisible()) {
+                checkoutConfirmed = true;
+                forceCheckoutRequested = false;
+                console.log(PREFIX, 'Checkout/payment stage detected; retry loop stopped');
+                return;
+            }
+            const retryAction = findTryAgainButton();
+            if (retryAction) {
+                handleSeatConflict();
+                return;
+            }
+            const current = findCheckoutButton();
+            if (current && enabled(current) && checkoutClicked) {
+                checkoutClicked = false;
+                checkoutRetryNotBefore = Date.now() + Math.min(5000, 1200 + checkoutRetryCount * 350);
+                console.warn(PREFIX, 'Checkout did not advance; will retry only after seat state is revalidated');
+                handleAutomaticCheckout();
+                return;
+            }
+            // The site may temporarily hide/disable Checkout while processing. Keep watching
+            // rather than issuing another click or permanently abandoning the checkout flow.
+            watchCheckoutTransition();
+        }, 4200);
+        return true;
+    }
+
+    function handleAutomaticCheckout() {
+        if (!location.pathname.endsWith('/seats') || checkoutClicked || checkoutConfirmed || Date.now() < checkoutRetryNotBefore) return;
+        if (hasValidSeatTarget()) {
+            const selected = Number(seatStatus.selectedCount) || 0;
+            const target = Number(seatStatus.targetCount) || 0;
+            const reason = forceCheckoutRequested
+                ? `W requested checkout after verified replacement selection (${selected}/${target})`
+                : `Verified seat target reached (${selected}/${target}) - Checkout clicked`;
+            if (triggerCheckout(reason)) forceCheckoutRequested = false;
+        }
+    }
+
+    function findTryAgainButton() {
+        const candidates = [...document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]')];
+        return candidates.find(el => {
+            if (!visible(el) || !enabled(el)) return false;
+            const labels = [el.innerText, el.getAttribute('aria-label'), el.textContent, el.value].map(clean);
+            return labels.some(label => /^(TRY AGAIN|RETRY|RETRY NOW)$/.test(label) || label.includes('TRY AGAIN'));
+        }) || null;
+    }
+
+    function isCheckoutProgressVisible() {
+        const path = location.pathname;
+        if (/(checkout|payment|order|booking|confirmation|review)/i.test(path)) return true;
+        const text = clean(document.body?.innerText || '');
+        return /PAYMENT DETAILS|PROCEED TO PAYMENT|BOOKING CONFIRMED|ORDER CONFIRMED|PAYMENT SUCCESSFUL|COMPLETE YOUR PAYMENT/.test(text);
+    }
+
+    function handleSeatConflict() {
+        if (!location.pathname.endsWith('/seats') || checkoutConfirmed) return;
+        const retry = findTryAgainButton();
+        if (!retry || Date.now() - lastTryAgainClickAt < 1400) return;
+        lastTryAgainClickAt = Date.now();
+        checkoutClicked = false;
+        if (checkoutRetryTimer) { clearTimeout(checkoutRetryTimer); checkoutRetryTimer = null; }
+        checkoutRetryNotBefore = Date.now() + 500;
+        seatStatus = null;
+        console.warn(PREFIX, 'Seat/checkout conflict detected - clicking Try Again and requesting fresh seat reconciliation');
+        retry.click();
+        notify('Seat conflict detected - retrying and replacing unavailable seats');
+        setTimeout(() => {
+            for (const frame of document.querySelectorAll('iframe')) {
+                try { frame.contentWindow.postMessage({ type: 'DISTRICT_V16_RECONCILE' }, '*'); } catch (e) {}
+            }
+        }, 450);
+    }
+
+    function requestForceCheckout(source) {
+        if (!location.pathname.endsWith('/seats') || checkoutConfirmed) return;
+        forceCheckoutRequested = false;
+        const checkout = findCheckoutButton();
+        if (!enabled(checkout)) {
+            notify('Checkout is not available yet');
+            return;
+        }
+        triggerCheckout(`W shortcut: Checkout clicked (${source})`, true);
+    }
+
+    function checkNavigation() {
+        const path = location.pathname;
+        const route = getDistrictShowRoute();
+        if (route) loadCoordMetadata();
+        if (path === previousPath) return;
+        const wasSeats = previousPath.endsWith('/seats');
+        const isDetails = path.endsWith('/details');
+        if (wasSeats && !path.endsWith('/seats')) releaseAllCoordSeats();
+        if (wasSeats && isDetails) {
+            returnedFromSeats = true;
+            detailsProceedClicked = true;
+            seatStatus = null;
+            console.log(PREFIX, 'Returned from seats. Automatic Proceed paused; restoring stadium view');
+            restoreSeatMapLayout();
+        }
+        if (path.includes('/shows/') && !path.endsWith('/details') && !path.endsWith('/seats')) {
+            returnedFromSeats = false;
+            detailsProceedClicked = false;
+        }
+        if (path.endsWith('/seats')) {
+            checkoutClicked = false;
+            if (checkoutRetryTimer) { clearTimeout(checkoutRetryTimer); checkoutRetryTimer = null; }
+            checkoutRetryCount = 0;
+            checkoutRetryNotBefore = 0;
+            seatStatus = null;
+            forceCheckoutRequested = false;
+            checkoutConfirmed = false;
+        } else {
+            if (wasSeats && (/(checkout|payment|order|booking|confirmation|review)/i.test(path))) {
+                checkoutConfirmed = true;
+                forceCheckoutRequested = false;
+                console.log(PREFIX, 'Checkout flow reached the next booking/payment stage; automatic retry stopped');
+            }
+            restoreSeatMapLayout();
+        }
+        previousPath = path;
+    }
+    function handleDetailsProceed() {
+        if (!location.pathname.endsWith('/details') || returnedFromSeats || detailsProceedClicked) return;
+        const button = [...document.querySelectorAll('button')].find(el => clean(el.innerText) === 'PROCEED' && enabled(el));
+        if (!button) return;
+        detailsProceedClicked = true;
+        button.click();
+        notify('Stand details Proceed clicked');
+    }
+
+    function sendConfigToFrames() {
+        if (!location.pathname.endsWith('/seats') || !maxTickets) return;
+        for (const frame of document.querySelectorAll('iframe')) {
+            try { frame.contentWindow.postMessage({ type: 'DISTRICT_V16_CONFIG', maxTickets }, '*'); } catch (e) {}
+        }
+    }
+
+    window.addEventListener('message', event => {
+        if (event.origin !== 'https://cdn-eu.seatsio.net') return;
+        const matching = [...document.querySelectorAll('iframe')].some(frame => frame.contentWindow === event.source);
+        if (!matching || !event.data) return;
+        if (event.data.type === 'DISTRICT_V16_COORD_CLAIM_REQUEST') {
+            handleCoordClaimRequest(event);
+            return;
+        }
+        if (event.data.type === 'DISTRICT_V16_COORD_CLAIM_SETTLED') {
+            handleCoordClaimSettlement(event.data);
+            return;
+        }
+        if (event.data.type !== 'DISTRICT_V16_SEAT_STATUS') return;
+        seatStatus = event.data;
+        reconcileCoordClaims(event.data.selectedIds || []);
+        handleAutomaticCheckout();
+    });
+
+    function handleWShortcut(event) {
+        if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.key.toLowerCase() !== 'w') return;
+        if (!location.pathname.endsWith('/seats')) return;
+        const target = event.target;
+        if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
+        event.preventDefault();
+        requestForceCheckout('District page');
+    }
+
+
+    window.addEventListener('resize', () => {
+        const frame = [...document.querySelectorAll('iframe')].find(f => /seatsio/i.test(f.src || '') || /seating chart/i.test(f.title || ''));
+        if (frame && frame.contentWindow) frame.contentWindow.postMessage({ type: 'DISTRICT_V16_FIT' }, '*');
+    }, { passive: true });
+    window.addEventListener('message', event => {
+        if (event.origin !== 'https://cdn-eu.seatsio.net') return;
+        const matching = [...document.querySelectorAll('iframe')].some(frame => frame.contentWindow === event.source);
+        if (!matching) return;
+        if (event.data?.type === 'DISTRICT_V16_FORCE_CHECKOUT') requestForceCheckout('Seats.io iframe');
+    });
+
+    function inspect() {
+        try {
+            checkNavigation();
+            if (location.pathname.endsWith('/seats')) {
+                if (!coordMetadata) loadCoordMetadata();
+                renewCoordClaims();
+            }
+            if (location.pathname.endsWith('/seats') && checkoutClicked && isCheckoutProgressVisible()) {
+                checkoutConfirmed = true;
+                forceCheckoutRequested = false;
+                if (checkoutRetryTimer) { clearTimeout(checkoutRetryTimer); checkoutRetryTimer = null; }
+                console.log(PREFIX, 'Checkout/payment progress detected in page; automatic retries stopped');
+            }
+            tryClick();
+            handleQuantity();
+            handleSeatConflict();
+            handleDetailsProceed();
+            applySeatMapLayout();
+            sendConfigToFrames();
+            handleAutomaticCheckout();
+        } catch (error) {
+            console.error(PREFIX, 'Inspection error:', error);
+        }
+    }
+
+    function init() {
+        if (!document.body) { setTimeout(init, 200); return; }
+        const observer = new MutationObserver(inspect);
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+        setInterval(inspect, CHECK_INTERVAL_MS);
+        tryClick();
+        inspect();
+        console.log(PREFIX, 'V16 monitoring started; BOOK TICKETS must be clicked manually; automatic seat selection and P shortcut are disabled');
+    }
+
+    window.addEventListener('pageshow', () => {
+        lastClickTime = 0;
+        originalTitle = document.title;
+        if (!location.pathname.endsWith('/seats')) restoreSeatMapLayout();
+        inspect();
+    });
+    window.addEventListener('beforeunload', () => {
+        releaseAllCoordSeats(true);
+        restoreSeatMapLayout();
+    });
+    init();
+})();
